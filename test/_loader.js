@@ -313,6 +313,7 @@ function loadDetectionCore({ sandboxBeforeRun } = {}) {
         // Game-scoring pure helpers (points / multiplier / grade layer).
         scoringHealthy: sandbox._ndScoringHealthy,
         multiplierForStreak: sandbox._ndMultiplierForStreak,
+        isUnheard: sandbox._ndIsUnheard,
         isStreakMilestone: sandbox._ndIsStreakMilestone,
         gradeFor: sandbox._ndGradeFor,
         // Drill conductor pure decision fns (ported from slopsmith 1.39.1).
