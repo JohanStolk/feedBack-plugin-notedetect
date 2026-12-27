@@ -661,6 +661,29 @@ const ND_BASE_SINGLE = 50;
 const ND_BASE_CHORD  = 100;
 
 // Streak-tier multiplier: ×1 → ×2 at 10, ×3 at 25, ×4 at 50.
+// Provisional miss for the highway: no verdict yet, but the live pitch
+// detector should have heard the note by now and hasn't. Renderers may
+// show it as missed early (the 3D highway's "missed notes fall off");
+// the final verdict still decides the score. `heardAt` = song time the
+// live detector last matched this note (undefined = never); a value from
+// a later pass (after a backward seek) doesn't count. Muted notes and
+// harmonics have no reliable live pitch, so they never go 'unheard'.
+const ND_UNHEARD_AFTER = 0.12;   // s past the note (on top of latencyOffset)
+const ND_UNHEARD_MAX = 1.5;      // s past the sustain's end: the verdict is in by then
+function _ndIsUnheard(o) {
+    if (!o || !o.liveFresh) return false;
+    const n = o.note || {};
+    if (n.mt || n.hm || n.hp || n.fhm) return false;
+    const t = o.chartTime, now = o.songT;
+    if (!Number.isFinite(t) || !Number.isFinite(now)) return false;
+    const sus = Number.isFinite(+n.sus) && +n.sus > 0 ? +n.sus : 0;
+    if (now <= t + Math.max(0, +o.latencyOffset || 0) + ND_UNHEARD_AFTER) return false;
+    if (now > t + sus + ND_UNHEARD_MAX) return false;
+    const h = o.heardAt;
+    const heard = Number.isFinite(h) && h <= now + 1e-6 && h >= t - 0.25;
+    return !heard;
+}
+
 function _ndMultiplierForStreak(streak) {
     return streak >= 50 ? 4 : streak >= 25 ? 3 : streak >= 10 ? 2 : 1;
 }
@@ -3300,6 +3323,11 @@ function createNoteDetector(options = {}) {
 
     // Detection state
     let detectedMidi = -1;
+    // performance.now() of the last live pitch poll (pitch or silence):
+    // the 'unheard' state needs a running live detector.
+    let _ndLivePitchAt = -Infinity;
+    // note key -> song time the live detector last heard it ('unheard').
+    const _ndHeardAt = new Map();
     let detectedConfidence = 0;
     let detectedString = -1;
     let detectedFret = -1;
@@ -4223,6 +4251,7 @@ function createNoteDetector(options = {}) {
                                     // same getPitchDetection downlevel fallback).
                                     const lp = await _ndBridgeRawPitch();
                                     if (!enabled || gen !== sessionGen) return;
+                                    _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
                                     if (lp && typeof lp.midiNote === 'number' && lp.midiNote >= 0
                                         && typeof lp.confidence === 'number'
                                         // Strict `>` to match _sustainStillHeld's
@@ -4323,6 +4352,7 @@ function createNoteDetector(options = {}) {
                                         best = n;
                                     }
                                 }
+                                _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
                                 if (best && best.confidence >= detectionConfidenceMin) {
                                     detectedMidi = best.midi;
                                     detectedConfidence = best.confidence;
@@ -4336,6 +4366,7 @@ function createNoteDetector(options = {}) {
                                 bridgeNewOnsets.clear();
                                 const p = await _ndBridgePitch();
                                 if (!enabled || gen !== sessionGen) return;
+                                _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
                                 if (p && typeof p.midiNote === 'number' && p.midiNote >= 0
                                     && typeof p.confidence === 'number' && p.confidence >= detectionConfidenceMin) {
                                     detectedMidi = p.midiNote;
@@ -5126,6 +5157,7 @@ function createNoteDetector(options = {}) {
                 if (_ndShared.model) {
                     result = await _ndCrepeDetect(buffer);
                     detectorUsed = 'crepe';
+                    _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
                     if (result.freq <= 0 || result.confidence < detectionConfidenceMin) {
                         result = _ndYinDetect(buffer, sr);
                         detectorUsed = 'yin';
@@ -5150,6 +5182,7 @@ function createNoteDetector(options = {}) {
         // floor — don't touch detection state or fire events.
         if (!enabled || gen !== sessionGen) return;
 
+        _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
         if (result.freq <= 0 || result.confidence < detectionConfidenceMin) {
             if (result.underBuffered && !underBufferWarned) {
                 console.warn(`[note_detect] ${detectorUsed} received an undersized buffer — low-frequency (bass) notes will drop silently. Check the frame accumulation path.`);
@@ -5304,8 +5337,25 @@ function createNoteDetector(options = {}) {
             if (songTLive >= chartTime - NOTE_LIVE_LEAD
                 && songTLive <= chartTime + susLive + NOTE_LIVE_TAIL
                 && _sustainStillHeld(key, note)) {
+                _ndMarkHeard(key, songTLive);
                 const a = _ndSustainGlowAlpha();
                 if (a > 0) return { state: 'active', alpha: a, live: true };
+            }
+            // Provisional miss: the live detector should have heard the note
+            // by now (audio latency + a detection frame) and hasn't. The
+            // heard-check runs a little longer than the glow window above,
+            // because the sound reaches the detector latencyOffset late.
+            const _nowMs = (typeof performance !== 'undefined' && performance.now)
+                ? performance.now() : Date.now();
+            const liveFresh = _nowMs - _ndLivePitchAt < 300;
+            const heardUntil = chartTime + Math.max(0, latencyOffset) + ND_UNHEARD_AFTER;
+            if (liveFresh && songTLive >= chartTime - NOTE_LIVE_LEAD && songTLive <= heardUntil
+                    && _sustainStillHeld(key, note)) {
+                _ndMarkHeard(key, songTLive);
+            }
+            if (_ndIsUnheard({ note, chartTime, songT: songTLive, latencyOffset,
+                    heardAt: _ndHeardAt.get(key), liveFresh })) {
+                return { state: 'unheard', alpha: 1 };
             }
             return null;  // not judged / not ringing above threshold — render normally
         }
@@ -5380,6 +5430,11 @@ function createNoteDetector(options = {}) {
     // TODO(slopsmith#254 follow-up): re-run the constraint chord scorer
     // per audio frame for sustained-and-hit chords so held chords glow
     // the same way held single notes do.
+    function _ndMarkHeard(key, songT) {
+        if (_ndHeardAt.size > 4000) _ndHeardAt.clear();
+        _ndHeardAt.set(key, songT);
+    }
+
     function _sustainStillHeld(key, note) {
         const nowMs = (typeof performance !== 'undefined' && performance.now)
             ? performance.now() : Date.now();
@@ -18540,6 +18595,13 @@ function createNoteDetector(options = {}) {
         _unbindDrillEvents: _drillUnbindEvents,
         _drillSyncFromLoopState: _drillSyncFromLoopState,
         _recordJudgment: recordJudgment,
+        // 'unheard' state test hooks (noteStateFor needs enable() otherwise).
+        _noteStateFor: noteStateFor,
+        _setEnabledForTest: (v) => { enabled = !!v; },
+        _setLivePitchForTest: (midi, conf) => {
+            detectedMidi = midi; detectedConfidence = conf;
+            _ndLivePitchAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        },
         // Position-aware score-recompute test hooks. _recomputeScoreToPosition
         // drives the rebuild directly; _bind/_unbindSeekResetEvents let tests
         // pin the song:seek listener-count contract without going through
