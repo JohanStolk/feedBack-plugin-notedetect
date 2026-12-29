@@ -281,3 +281,39 @@ test('an empty or throwing effective tuning falls back to the song info', () => 
     assert.equal(state.capo, 0);
     det.destroy();
 });
+
+test('a chart transform changing mid-song (no song events) resyncs tuning and capo', () => {
+    // Magic Retune: a fixed shift left over from the previous song re-fretted
+    // this D-standard bass chart (effective tuning = the shifted instrument);
+    // switching to "match each song" mid-song drops the re-fret. The chart is
+    // re-staged without song:ready / arrangement:changed, so only the per-tick
+    // check notices; without it the old tuning stayed and every note was
+    // expected at the wrong pitch.
+    const core = loadDetectionCore();
+    const det = mountDetectorWithSong(core, {
+        arrangement: 'Bass', tuning: [-2, -2, -2, -2], capo: 0, stringCount: 4,
+    });
+    core.highway.getTuning = () => [1, 1, 1, 1];      // re-fretted for a fixed +1
+    core.highway.getCapo = () => 0;
+    det._syncChartStateFromHw();
+    assert.deepEqual([...det._getChartState().tuningOffsets], [1, 1, 1, 1]);
+    assert.equal(det._resyncIfChartContextChanged(), false, 'nothing changed yet');
+
+    core.highway.getTuning = () => [-2, -2, -2, -2];  // re-fret removed
+    assert.equal(det._resyncIfChartContextChanged(), true);
+    assert.deepEqual([...det._getChartState().tuningOffsets], [-2, -2, -2, -2]);
+    assert.equal(det._resyncIfChartContextChanged(), false, 'only once per change');
+
+    core.highway.getCapo = () => 2;                    // a capo-only change counts too
+    assert.equal(det._resyncIfChartContextChanged(), true);
+    assert.equal(det._getChartState().capo, 2);
+    det.destroy();
+});
+
+test('the per-tick check does nothing without a song', () => {
+    const core = loadDetectionCore();
+    const det = mountDetectorWithSong(core, {});
+    core.highway.getSongInfo = () => null;
+    assert.equal(det._resyncIfChartContextChanged(), false);
+    det.destroy();
+});

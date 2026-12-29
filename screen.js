@@ -3371,6 +3371,7 @@ function createNoteDetector(options = {}) {
     // and is overwritten from hw.getSongInfo() before any detection runs.
     let currentArrangement = 'guitar';
     let tuningOffsets = [0, 0, 0, 0, 0, 0];
+    let _ndChartContextKey = '';     // see _ndResyncIfChartContextChanged
     let capo = 0;
     let currentStringCount = 6; // kept in sync with tuningOffsets.length
 
@@ -4117,6 +4118,7 @@ function createNoteDetector(options = {}) {
                         // that only hits the bridge on an actual state change.
                         _ndUpdateMlGate();
                         if (!enabled || processingFrame) return;
+                        _ndResyncIfChartContextChanged();
                         processingFrame = true;
                         const gen = sessionGen;
                         try {
@@ -4475,6 +4477,7 @@ function createNoteDetector(options = {}) {
             // letting a stale detection overwrite a newer one.
             detectInterval = setInterval(() => {
                 if (processingFrame || !pendingBuffer) return;
+                _ndResyncIfChartContextChanged();
                 const buf = pendingBuffer;
                 pendingBuffer = null;
                 processingFrame = true;
@@ -13641,6 +13644,7 @@ function createNoteDetector(options = {}) {
         if (Array.isArray(tuning)) tuningOffsets = tuning;
         if (Number.isFinite(effCapo)) capo = effCapo;
         else if (Number.isFinite(info.capo)) capo = info.capo;
+        _ndChartContextKey = _ndCurrentChartContextKey();
 
         // String-count resolution, in precedence order:
         //   1. hw.getStringCount() — host's authoritative count. Asked
@@ -13677,6 +13681,37 @@ function createNoteDetector(options = {}) {
         } else if (Array.isArray(tuning)) {
             currentStringCount = tuning.length;
         }
+    }
+
+    // The tuning/capo/string count note_detect last read from the highway.
+    // A chart-transform refresh (Magic Retune switching from a fixed shift to
+    // "match each song" mid-song, or its re-fret setting) re-stages the chart
+    // without a song:ready / arrangement:changed, so the events above never
+    // fire: the notes change under us while tuningOffsets keep the old
+    // tuning, and every re-fretted string is scored at the wrong pitch. The
+    // detect loops call this every tick (a few getters and a string compare)
+    // and re-read the chart state when the effective values moved; the
+    // cleared signature makes the engine verifier re-push the chart too.
+    function _ndCurrentChartContextKey() {
+        if (!hw || typeof hw.getSongInfo !== 'function') return '';
+        let info = null, tun = null, cap = null, sc = null;
+        try { info = hw.getSongInfo(); } catch (_) {}
+        if (!info) return '';
+        try { tun = typeof hw.getTuning === 'function' ? hw.getTuning() : null; } catch (_) {}
+        try { cap = typeof hw.getCapo === 'function' ? hw.getCapo() : null; } catch (_) {}
+        try { sc = typeof hw.getStringCount === 'function' ? hw.getStringCount() : null; } catch (_) {}
+        if (!Array.isArray(tun) || !tun.length) tun = info.tuning;
+        if (!Number.isFinite(cap)) cap = info.capo;
+        return `${Array.isArray(tun) ? tun.join(',') : ''}|${cap}|${sc}|${info.arrangement || ''}`;
+    }
+    function _ndResyncIfChartContextChanged() {
+        const key = _ndCurrentChartContextKey();
+        if (!key || key === _ndChartContextKey) return false;
+        const first = _ndChartContextKey === '';
+        _syncChartStateFromHw();
+        _ndVerifierChartSig = '';
+        if (!first) console.log('[note_detect] chart tuning changed mid-song (chart transform):', key);
+        return true;
     }
 
     // ── Engine-side chart verification (desktop bridge) ───────────────────
@@ -18552,6 +18587,7 @@ function createNoteDetector(options = {}) {
         _bindChartStateEvents: _chartStateBindEvents,
         _unbindChartStateEvents: _chartStateUnbindEvents,
         _syncChartStateFromHw: _syncChartStateFromHw,
+        _resyncIfChartContextChanged: _ndResyncIfChartContextChanged,
         // Auto-record test hooks — same rationale. Production binds from
         // enableImpl() / unbinds from destroy(); tests drive them without
         // the audio pipeline to assert the song:loaded auto-arm.
